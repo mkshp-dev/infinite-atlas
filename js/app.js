@@ -945,7 +945,8 @@ function updateHud(now) {
     altEl.textContent = descent?.active ? `${Math.round(descent.altitude)} m` : '—';
     scaleEl.textContent = '3D';
     scaleEl.title = stats
-      ? `chunks ${stats.activeChunks} · pending ${stats.pendingChunks} · LOD ${stats.lodCounts.slice(0, 3).join('/')}`
+      ? `chunks ${stats.activeChunks} · pending ${stats.pendingChunks} · LOD ${stats.lodCounts.slice(0, 3).join('/')}` +
+        ` · quality ${stats.quality.name} @ ${stats.quality.pixelRatio.toFixed(2)}x`
       : 'chunked local terrain';
     levelEl.textContent = view?.ready ? `${Math.round(view.triangles / 1000)}k` : '—';
     fpsEl.textContent = `${Math.round(view?.fps || fps)}`;
@@ -960,9 +961,12 @@ function updateHud(now) {
       const pending = stats?.pendingChunks ?? 0;
       const veg = stats?.vegetation;
       const compact = (n) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : `${n}`);
-      const vegTxt = veg
+      // Only mention quality once the view has had to step down, so a capable
+      // device sees the same status line as before.
+      const qualityTxt = stats?.quality?.tier > 0 ? ` · ${stats.quality.name} quality` : '';
+      const vegTxt = (veg
         ? ` · ${compact(veg.treeInstances)} trees · ${compact(veg.groundInstances)} ground`
-        : '';
+        : '') + qualityTxt;
       if (descent?.active) {
         statusEl.textContent =
           `descending · ${Math.round(descent.altitude)} m · ${stats.activeChunks} chunks${vegTxt}`;

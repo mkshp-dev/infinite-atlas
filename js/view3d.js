@@ -12,6 +12,22 @@ import { valueNoise2 } from './noise.js';
 
 const SKY = 0xb9cbc6;
 const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
+// Adaptive quality tiers, best first. When frames stay slow the view steps
+// down: first render resolution (fill rate), then vegetation density and view
+// distance (most of the triangle count), with fog pulled in to hide the nearer
+// edge. Placement never changes, only how much of it is drawn.
+const QUALITY_TIERS = [
+  { name: 'full', pixelScale: 1, vegBias: 0, nearGroundOnly: false, radiusDrop: 0 },
+  { name: 'high', pixelScale: 0.8, vegBias: 0, nearGroundOnly: false, radiusDrop: 0 },
+  { name: 'medium', pixelScale: 0.65, vegBias: 1, nearGroundOnly: false, radiusDrop: 1 },
+  { name: 'low', pixelScale: 0.5, vegBias: 2, nearGroundOnly: true, radiusDrop: 2 },
+];
+const SLOW_FRAME_MS = 45; // slower than ~22 fps counts against the budget
+const FAST_FRAME_MS = 22; // faster than ~45 fps counts towards an upgrade
+const SLOW_BUDGET_MS = 1200; // accumulated slow time before stepping down
+const UPGRADE_MS = 5000; // sustained fast time before stepping back up
+const MAX_UPGRADE_MS = 60000;
+
 const smoothstep = (a, b, v) => {
   const t = clamp((v - a) / (b - a), 0, 1);
   return t * t * (3 - 2 * t);
@@ -45,6 +61,18 @@ export class TerrainView3D {
     this.lastGenerationMs = 0;
     this.triangles = 0;
     this.fps = 0;
+
+    this.basePixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
+    this.quality = {
+      tier: 0,
+      frameMs: 0,
+      slowMs: 0,
+      fastMs: 0,
+      upgradeMs: UPGRADE_MS,
+      holdUntil: 0,
+      lastUpgrade: -Infinity,
+      changes: 0,
+    };
 
     this.yaw = 0.72;
     this.pitch = 0.62;
@@ -105,7 +133,7 @@ export class TerrainView3D {
       powerPreference: 'high-performance',
       alpha: false,
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    this.renderer.setPixelRatio(this.basePixelRatio);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.05;
@@ -374,18 +402,26 @@ export class TerrainView3D {
   // In descent the visible disc shrinks as the subject nears the ground: the
   // horizon is closer, the fog closes in and the chunk ring can be smaller.
   // This is the 3D version of the 2D descent's altitude -> zoom rule.
+  // The widest ring the current quality tier allows.
+  #maxRadius() {
+    const drop = QUALITY_TIERS[this.quality.tier].radiusDrop;
+    return Math.max(3, this.visibleRadius - drop);
+  }
+
   #activeRadius() {
-    if (!this.descent.active) return this.visibleRadius;
+    const maxRadius = this.#maxRadius();
+    if (!this.descent.active) return maxRadius;
     const altitude = this.descent.altitude;
     const radius = Math.ceil(2 + (altitude / this.chunkSize) * 3.2);
-    return clamp(radius, 2, this.visibleRadius);
+    return clamp(radius, 2, maxRadius);
   }
 
   #updateFog() {
     if (!this.scene.fog) return;
     if (!this.descent.active) {
-      this.scene.fog.near = this.chunkSize * 3.2;
-      this.scene.fog.far = this.chunkSize * 11;
+      const scale = this.#maxRadius() / this.visibleRadius;
+      this.scene.fog.near = this.chunkSize * 3.2 * scale;
+      this.scene.fog.far = this.chunkSize * 11 * scale;
       return;
     }
     const radius = this.#activeRadius();
@@ -483,9 +519,10 @@ export class TerrainView3D {
     this.queue.sort((a, b) => a.priority - b.priority);
     this.#pumpQueue();
 
-    // Shrinking the ring on the way down should actually free the far chunks,
-    // not just stop asking for them. They are already almost fully fogged.
-    if (this.descent.active) {
+    // Shrinking the ring on the way down (or for a lower quality tier) should
+    // actually free the far chunks, not just stop asking for them. They are
+    // already almost fully fogged.
+    if (this.descent.active || radius < this.visibleRadius) {
       const cull = radius * this.chunkSize * 1.15;
       for (const chunk of Array.from(this.chunks.values())) {
         const cx = (chunk.cx + 0.5) * this.chunkSize;
@@ -926,7 +963,11 @@ export class TerrainView3D {
     const meshes = [];
     let treeInstances = 0;
     let groundInstances = 0;
+    // lodLevel is the distance band (kept for hysteresis); drawLevel adds the
+    // quality bias and picks which instances the LOD mask lets through.
     const lodLevel = this.#vegetationLodForChunk(chunk);
+    const tier = QUALITY_TIERS[this.quality.tier];
+    const drawLevel = Math.min(2, lodLevel + tier.vegBias);
     const dummy = this._vegDummy || (this._vegDummy = new THREE.Object3D());
     const color = this._vegColor || (this._vegColor = new THREE.Color());
     const hasColor = THREE.InstancedMesh.prototype.setColorAt !== undefined;
@@ -936,9 +977,11 @@ export class TerrainView3D {
       if (count === 0) continue;
       const geometry = this.vegGeometries[type];
       if (!geometry) continue;
+      const ground = type === 'grass' || type === 'shrub';
+      if (ground && tier.nearGroundOnly && lodLevel > 0) continue;
       let visible = 0;
       for (let i = 0; i < count; i++) {
-        if ((arr[i * 7 + 6] || 7) & (1 << lodLevel)) visible += 1;
+        if ((arr[i * 7 + 6] || 7) & (1 << drawLevel)) visible += 1;
       }
       if (visible === 0) continue;
 
@@ -947,7 +990,7 @@ export class TerrainView3D {
       let j = 0;
       for (let i = 0; i < count; i++) {
         const o = i * 7;
-        if (!((arr[o + 6] || 7) & (1 << lodLevel))) continue;
+        if (!((arr[o + 6] || 7) & (1 << drawLevel))) continue;
         const v = arr[o + 5] || 0;
         dummy.position.set(arr[o], arr[o + 1], arr[o + 2]);
         dummy.rotation.set(0, arr[o + 4], 0);
@@ -983,6 +1026,7 @@ export class TerrainView3D {
       treeInstances,
       groundInstances,
       lodLevel,
+      qualityTier: this.quality.tier,
       generationMs: vegetationData.generationMs || 0,
     };
     this.#updateVegetationStats();
@@ -1029,7 +1073,10 @@ export class TerrainView3D {
     for (const chunk of this.chunks.values()) {
       if (!chunk.vegetationData) continue;
       const lodLevel = this.#vegetationLodForChunk(chunk);
-      if (chunk.vegetation?.lodLevel === lodLevel) continue;
+      if (
+        chunk.vegetation?.lodLevel === lodLevel &&
+        chunk.vegetation.qualityTier === this.quality.tier
+      ) continue;
       this.#applyVegetation(chunk, chunk.vegetationData);
       changed = true;
     }
@@ -1131,11 +1178,62 @@ export class TerrainView3D {
       lodCounts,
       generationMs: this.lastGenerationMs,
       radius: this.#activeRadius(),
+      maxRadius: this.#maxRadius(),
+      visibleRadius: this.visibleRadius,
       evictedChunks: this.evictedChunks,
       completedJobs: this.completedJobs,
       vegetation: this.vegetationStats || { treeInstances: 0, groundInstances: 0, chunks: 0, generationMs: 0, batches: 0, lodDist: [0, 0, 0], approxMemoryMB: 0 },
       descent: this.getDescent(),
+      quality: {
+        tier: this.quality.tier,
+        name: QUALITY_TIERS[this.quality.tier].name,
+        pixelRatio: this.renderer.getPixelRatio(),
+        frameMs: this.quality.frameMs,
+        changes: this.quality.changes,
+      },
     };
+  }
+
+  // --- Adaptive quality -----------------------------------------------------
+
+  // Called once per frame with the real (uncapped) frame interval. Slow frames
+  // fill a budget; once it is spent the view steps down a tier. Sustained fast
+  // frames step back up, and an upgrade that immediately proves too expensive
+  // doubles the wait before the next attempt, so the tier cannot flap.
+  #updateQuality(frameMs, now) {
+    const q = this.quality;
+    if (document.hidden || frameMs <= 0) return;
+    q.frameMs = q.frameMs ? q.frameMs * 0.9 + frameMs * 0.1 : frameMs;
+    if (now < q.holdUntil) return;
+
+    if (frameMs > SLOW_FRAME_MS) q.slowMs += frameMs;
+    else q.slowMs = Math.max(0, q.slowMs - frameMs * 0.5);
+    if (frameMs < FAST_FRAME_MS) q.fastMs += frameMs;
+    else q.fastMs = 0;
+
+    if (q.slowMs > SLOW_BUDGET_MS && q.tier < QUALITY_TIERS.length - 1) {
+      if (now - q.lastUpgrade < 8000) q.upgradeMs = Math.min(MAX_UPGRADE_MS, q.upgradeMs * 2);
+      this.setQualityTier(q.tier + 1, now);
+    } else if (q.fastMs > q.upgradeMs && q.tier > 0) {
+      q.lastUpgrade = now;
+      this.setQualityTier(q.tier - 1, now);
+    }
+  }
+
+  setQualityTier(tier, now = performance.now()) {
+    const q = this.quality;
+    const next = clamp(Math.round(tier), 0, QUALITY_TIERS.length - 1);
+    q.slowMs = 0;
+    q.fastMs = 0;
+    // Give the new settings a moment to settle before judging them.
+    q.holdUntil = now + 600;
+    if (next === q.tier) return;
+    q.tier = next;
+    q.changes += 1;
+    this.renderer.setPixelRatio(this.basePixelRatio * QUALITY_TIERS[next].pixelScale);
+    this.resize();
+    this.#updateFog();
+    this.#updateVegetationLods();
   }
 
   // --- World / camera -------------------------------------------------------
@@ -1474,6 +1572,13 @@ export class TerrainView3D {
     this.canvas.addEventListener('dblclick', this.onDoubleClick);
     this.canvas.addEventListener('contextmenu', this.onContextMenu);
 
+    // A background tab pauses rAF; the first frame back must not read as slow.
+    this.onVisibility = () => {
+      this.lastFrame = performance.now();
+      this.quality.holdUntil = this.lastFrame + 600;
+    };
+    document.addEventListener('visibilitychange', this.onVisibility);
+
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(this.canvas);
   }
@@ -1488,9 +1593,11 @@ export class TerrainView3D {
       if (!this.running) return;
       // Cap dt so a background tab or a long hitch cannot teleport the
       // descent (or spin the wind model) forward by seconds at once.
-      const dt = Math.min(0.1, Math.max(0, (now - this.lastFrame) / 1000));
+      const frameMs = now - this.lastFrame;
+      const dt = Math.min(0.1, Math.max(0, frameMs / 1000));
       this.lastFrame = now;
-      if (dt > 0) this.fps = this.fps * 0.92 + (1 / dt) * 0.08;
+      if (frameMs > 0) this.fps = this.fps * 0.92 + (1000 / frameMs) * 0.08;
+      this.#updateQuality(frameMs, now);
       if (this.descent.active) this.#updateDescentCamera(dt);
       else this.#updateCamera();
       this.#updateFog();
@@ -1520,6 +1627,7 @@ export class TerrainView3D {
     this.inFlight.clear();
 
     this.resizeObserver?.disconnect();
+    document.removeEventListener('visibilitychange', this.onVisibility);
     this.canvas.removeEventListener('pointerdown', this.onPointerDown);
     this.canvas.removeEventListener('pointermove', this.onPointerMove);
     this.canvas.removeEventListener('pointerup', this.onPointerUp);

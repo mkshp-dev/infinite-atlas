@@ -249,6 +249,8 @@ const canopy = () =>
       vz: v.descent.vz,
       radius: v.stats.radius,
       fogFar: v.scene.fog.far,
+      // Orbit fog shrinks with the ring when the quality governor steps down.
+      orbitFogFar: (v.chunkSize * 11 * v.stats.maxRadius) / v.stats.visibleRadius,
       clouds: v.cloudGroup.visible,
       chunks: v.stats.activeChunks,
       button: document.querySelector('#descend-3d')?.textContent,
@@ -349,7 +351,7 @@ const landed = await canopy();
 console.log(
   'canopy landed:',
   !landed.active && landed.landed,
-  '| orbit fog restored:', landed.fogFar === 5632,
+  '| orbit fog restored:', Math.abs(landed.fogFar - landed.orbitFogFar) < 1e-6,
   '| clouds off:', !landed.clouds,
   '| button:', landed.button,
 );
@@ -475,6 +477,45 @@ console.log(
   '| LOD bands:', vegCheck.lodDist.join('/'),
   '| lod meta ok:', vegCheck.lodOk && vegCheck.meshLodOk,
   '| camera above ground:', vegCheck.camAboveGround,
+);
+
+// Adaptive quality: forcing the lowest and highest tiers must change render
+// resolution, drawn vegetation and the orbit fog, and the stats must say so.
+// Everything runs in one evaluate so the governor cannot move between reads.
+const quality = await page.evaluate(() => {
+  const v = window.__atlas.state.view3d;
+  const read = () => {
+    const s = v.stats;
+    return {
+      tier: s.quality.tier,
+      name: s.quality.name,
+      pixelRatio: v.renderer.getPixelRatio(),
+      drawn: s.vegetation.treeInstances + s.vegetation.groundInstances,
+      maxRadius: s.maxRadius,
+      fogFar: v.scene.fog.far,
+    };
+  };
+  v.setQualityTier(0);
+  const full = read();
+  v.setQualityTier(3);
+  const low = read();
+  v.setQualityTier(0);
+  const restored = read();
+  return { full, low, restored };
+});
+console.log(
+  'adaptive quality steps down:',
+  quality.low.name === 'low' &&
+    quality.low.pixelRatio < quality.full.pixelRatio &&
+    quality.low.drawn < quality.full.drawn &&
+    quality.low.maxRadius < quality.full.maxRadius &&
+    quality.low.fogFar < quality.full.fogFar,
+  '| restores:',
+  quality.restored.name === 'full' &&
+    quality.restored.pixelRatio === quality.full.pixelRatio &&
+    quality.restored.drawn === quality.full.drawn,
+  '| drawn full/low:', quality.full.drawn, '/', quality.low.drawn,
+  '| pixel ratio:', quality.full.pixelRatio, '->', quality.low.pixelRatio,
 );
 
 // Mobile.

@@ -115,6 +115,14 @@ camera target as you pan.
   stale-request ignoring, duplicate in-flight prevention, cache/eviction, and
   GPU geometry/material disposal. Leaving 3D mode tears down renderer, workers,
   terrain and vegetation resources.
+- **Adaptive quality.** The view watches its own frame time. If frames stay
+  slower than ~22 fps it steps down through `full` → `high` → `medium` →
+  `low`: first render resolution, then vegetation density and view distance,
+  with fog pulled in so the nearer edge stays hidden. Sustained fast frames
+  step back up, and an upgrade that immediately proves too expensive doubles
+  the wait before the next try, so the tier does not flap. Placement is never
+  changed, only how much of it is drawn. A reduced tier is shown in the status
+  line; the zoom readout's tooltip always shows the tier and pixel ratio.
 - **Diagnostics.** The HUD/status reports active chunks, pending work, triangle
   count, LOD mix, vegetation counts/batches, generation time, and FPS.
 - **Parachute descent.** Press `F` (or **descend from sky**) to fall through the
@@ -297,7 +305,8 @@ beaches, snow and grain).
 
 `js/terrain3d-data.js` holds `TERRAIN3D_DEFAULTS` (`size`, `segments`,
 `heightScale`) for the mesh; `js/view3d.js` holds the camera limits, fog,
-lighting and orbit sensitivity. `js/descent.js` holds the feel of the drop:
+lighting and orbit sensitivity, and `QUALITY_TIERS` plus the
+`SLOW_FRAME_MS`/`FAST_FRAME_MS` thresholds for the adaptive quality governor. `js/descent.js` holds the feel of the drop:
 `START_ALTITUDE`, `FALL_RATE`, `MAX_SPEED` and `SCALE_PER_METRE` control the
 height, duration, drift and how far the camera tightens. `js/audio.js` holds the
 wind gains, filter ranges, flutter rate and touchdown envelope. `js/app.js`
